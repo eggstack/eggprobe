@@ -77,13 +77,26 @@ jobs:
           s=s.replace(entry,'''    // Staged adapter migration: typed TLS evidence takes precedence over generic connect.
               eprintln!("probe classification: kind={} transport={:?} network={:?}", failure.error().kind(), failure.error().transport_failure_kind(), failure.network_failure_kind());
               if failure.error().custom_transport_error().is_none() && matches!(failure.error().transport_failure_kind(), Some(eggfetch_core::TransportFailureKind::Tls)) {
+                  // A CONNECT relay may close before forwarding the peer alert. Require exact typed client validation evidence.
+                  if std::env::var_os("PROBE_REQUIRE_UNKNOWN_ISSUER").is_some() {
+                      let mut work: Vec<&(dyn std::error::Error + 'static)> = vec![failure.error()];
+                      let mut unknown_issuer = false;
+                      for _ in 0..64 {
+                          let Some(node) = work.pop() else { break; };
+                          if matches!(node.downcast_ref::<rustls::Error>(), Some(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))) { unknown_issuer = true; break; }
+                          if let Some(source) = node.source() { work.push(source); }
+                          if let Some(io) = node.downcast_ref::<std::io::Error>() { if let Some(source) = io.get_ref() { work.push(source); } }
+                      }
+                      assert!(unknown_issuer, "missing typed rustls UnknownIssuer cause");
+                      eprintln!("probe wire client rejected certificate: UnknownIssuer");
+                  }
                   return simple_error(DiagnosticErrorKind::Tls, DiagnosticStage::TlsHandshake, "TLS handshake failed");
               }
           '''+entry)
           engine.write_text(s)
           p=Path("crates/eggprobe-core/tests/routed_qualification.rs")
           p.write_text(p.read_text()+r'''
-          async fn serve_probe_tls(hybrid: bool, success: bool) -> (u16, tokio::task::JoinHandle<()>) {
+          async fn serve_probe_tls(hybrid: bool, success: bool, routed: bool) -> (u16, tokio::task::JoinHandle<()>) {
               use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
               use std::sync::Arc;
               use tokio::io::AsyncWriteExt;
@@ -105,7 +118,11 @@ jobs:
                   let tls=tokio::time::timeout(Duration::from_secs(5),tokio_rustls::TlsAcceptor::from(Arc::new(cfg)).accept(raw)).await.unwrap();
                   if !success {
                       let err=tls.err().expect("untrusted certificate accepted");
-                      assert!(matches!(err.get_ref().and_then(|s|s.downcast_ref::<rustls::Error>()),Some(rustls::Error::AlertReceived(rustls::AlertDescription::UnknownCA))),"{err:?}");
+                      let peer_unknown_ca=matches!(err.get_ref().and_then(|s|s.downcast_ref::<rustls::Error>()),Some(rustls::Error::AlertReceived(rustls::AlertDescription::UnknownCA)));
+                      // On a routed rejection, the relay may close before forwarding the alert;
+                      // the client assertion above independently requires exact typed UnknownIssuer.
+                      assert!(peer_unknown_ca || (routed && err.kind()==std::io::ErrorKind::UnexpectedEof),"{err:?}");
+                      eprintln!("probe refused handshake without accepted TLS/HTTP: routed={routed} peer_unknown_ca={peer_unknown_ca}");
                       return;
                   }
                   let mut tls=tls.unwrap();
@@ -128,7 +145,8 @@ jobs:
               for routed in [false,true] {
                   for hybrid in [false,true] {
                       for trusted in [false,true] {
-                          let (port,server)=serve_probe_tls(hybrid,trusted).await;
+                          let (port,server)=serve_probe_tls(hybrid,trusted,routed).await;
+                          eprintln!("probe fixture routed={routed} hybrid={hybrid} trusted={trusted}");
                           let suffix=if trusted {"trusted"}else{"untrusted"};
                           let url=format!("https://127.0.0.1:{port}/{suffix}");
                           let mut p=plan("127.0.0.1",Some(port),&format!("http://expected-user:expected-password@{addr}"),vec![ProbeSpec::Http{url,method:"GET".into()}]);
@@ -155,7 +173,7 @@ jobs:
           cargo fmt --all
       - name: Actual private HTTPS loopback probe and route semantics
         run: |
-          cargo test --locked -p eggprobe-core --test routed_qualification pqc_actual_probe_over_direct_and_authenticated_connect -- --nocapture
+          PROBE_REQUIRE_UNKNOWN_ISSUER=1 cargo test --locked -p eggprobe-core --test routed_qualification pqc_actual_probe_over_direct_and_authenticated_connect -- --nocapture
           cargo test --locked -p eggprobe-core --test routed_qualification http_connect_route_reaches_http1_origin
           cargo test --locked -p eggprobe-core --test routed_qualification http_connect_auth_rejection_keeps_typed_provenance
           cargo test --locked -p eggprobe-core --test routed_qualification routed_hop_connect_error_keeps_typed_stage_and_never_dials_target_directly
