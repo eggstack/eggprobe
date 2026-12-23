@@ -28,7 +28,7 @@ jobs:
           import re
           p = Path("crates/eggprobe-core/Cargo.toml")
           s = p.read_text()
-          deps = {"eggfetch-core":["eggfetch","4807aa17d3a986ccd43b47821133c9fac01242f2"],"eggress-core":["eggress","94106863883144006c3c9c586c72d44f7ef424c7"],"eggress-embed":["eggress","94106863883144006c3c9c586c72d44f7ef424c7"]}
+          deps = {"eggfetch-core":["eggfetch","4807aa17d3a986ccd43b47821133c9fac01242f2"],"eggress-core":["eggress","9966514a4cdbbd827def95e375ef93970f522dfc"],"eggress-embed":["eggress","9966514a4cdbbd827def95e375ef93970f522dfc"]}
           for name, (repo, rev) in deps.items():
               pattern = r'(?m)^(' + re.escape(name) + r' = )(.+)$'
               def replace(m):
@@ -41,12 +41,112 @@ jobs:
                   return m.group(1) + value
               s, count = re.subn(pattern, replace, s)
               assert count == 1, name
+          s = s.replace('"standard-http2", "tls-rustls"', '"standard-http2", "tls-rustls", "tls-aws-lc-pqc"')
+          assert 'tls-aws-lc-pqc' in s
           p.write_text(s)
           PY
           git diff -- 'crates/eggprobe-core/Cargo.toml'
           cargo update --workspace
           cargo tree --workspace | grep -E 'egg(fetch|serve|ress)|eggnet-tls' | sort -u
-      - name: Compile-only compatibility gate (no network service invocation)
+      - name: Prepare disposable local TLS fixtures
         run: |
-          cargo check --locked --workspace --all-targets --all-features
-          cargo check --locked --workspace --all-targets
+          D="$RUNNER_TEMP/probe-fixture"
+          mkdir -p "$D"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Local probe test CA' -addext 'basicConstraints=critical,CA:TRUE' -keyout "$D/ca.key" -out "$D/ca.pem"
+          openssl req -newkey rsa:2048 -nodes -subj '/CN=127.0.0.1' -keyout "$D/leaf.key" -out "$D/leaf.csr"
+          printf '%s\n' 'subjectAltName=IP:127.0.0.1' 'extendedKeyUsage=serverAuth' > "$D/ext"
+          openssl x509 -req -in "$D/leaf.csr" -CA "$D/ca.pem" -CAkey "$D/ca.key" -CAcreateserial -days 1 -extfile "$D/ext" -out "$D/leaf.pem"
+          openssl x509 -in "$D/leaf.pem" -outform DER -out "$D/leaf.der"
+          openssl pkcs8 -topk8 -nocrypt -in "$D/leaf.key" -outform DER -out "$D/key.der"
+          echo "PROBE_FIXTURE=$D" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          from pathlib import Path
+          engine=Path("crates/eggprobe-core/src/engine.rs")
+          s=engine.read_text()
+          marker="        match &plan.route {\n"
+          index=s.index(marker,s.index("    async fn http("))
+          s=s[:index]+'''        // Disposable rehearsal only: explicit private anchor for selected localhost tests.
+                  if url.starts_with("https://127.0.0.1:") && url.ends_with("/trusted") {
+                      let path = std::path::PathBuf::from(std::env::var_os("PROBE_FIXTURE").unwrap());
+                      builder = builder.tls_config(eggfetch_core::tls::TlsConfig::builder()
+                          .additional_ca_certificate_path(path.join("ca.pem")).unwrap().build());
+                  }
+          '''.replace("\n        ", "\n")+s[index:]
+          engine.write_text(s)
+          p=Path("crates/eggprobe-core/tests/routed_qualification.rs")
+          p.write_text(p.read_text()+r'''
+          async fn serve_probe_tls(hybrid: bool, success: bool) -> (u16, tokio::task::JoinHandle<()>) {
+              use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+              use std::sync::Arc;
+              use tokio::io::AsyncWriteExt;
+              let path=std::path::PathBuf::from(std::env::var_os("PROBE_FIXTURE").unwrap());
+              let cert=CertificateDer::from(std::fs::read(path.join("leaf.der")).unwrap());
+              let key=PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::fs::read(path.join("key.der")).unwrap()));
+              let mut provider=if hybrid {rustls::crypto::aws_lc_rs::default_provider()} else {rustls::crypto::ring::default_provider()};
+              let expected=if hybrid {"X25519MLKEM768"} else {"X25519"};
+              provider.kx_groups.retain(|group| format!("{:?}",group.name())==expected);
+              assert_eq!(provider.kx_groups.len(),1);
+              let mut cfg=rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                  .with_protocol_versions(&[&rustls::version::TLS13]).unwrap()
+                  .with_no_client_auth().with_single_cert(vec![cert],key).unwrap();
+              cfg.alpn_protocols=vec![b"http/1.1".to_vec()];
+              let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+              let port=listener.local_addr().unwrap().port();
+              let handle=tokio::spawn(async move {
+                  let (raw,_)=tokio::time::timeout(Duration::from_secs(5),listener.accept()).await.unwrap().unwrap();
+                  let tls=tokio::time::timeout(Duration::from_secs(5),tokio_rustls::TlsAcceptor::from(Arc::new(cfg)).accept(raw)).await.unwrap();
+                  if !success {
+                      let err=tls.err().expect("untrusted certificate accepted");
+                      assert!(matches!(err.get_ref().and_then(|s|s.downcast_ref::<rustls::Error>()),Some(rustls::Error::AlertReceived(rustls::AlertDescription::UnknownCA))),"{err:?}");
+                      return;
+                  }
+                  let mut tls=tls.unwrap();
+                  let group=format!("{:?}",tls.get_ref().1.negotiated_key_exchange_group().unwrap().name());
+                  assert_eq!(group,expected);
+                  eprintln!("probe wire group={group}");
+                  let mut req=Vec::new();
+                  let mut buf=[0;1024];
+                  while !req.windows(4).any(|w|w==b"\r\n\r\n") {
+                      let n=tls.read(&mut buf).await.unwrap(); assert!(n>0); req.extend_from_slice(&buf[..n]); assert!(req.len()<16384);
+                  }
+                  tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+                  tls.shutdown().await.unwrap();
+              });
+              (port,handle)
+          }
+          #[tokio::test]
+          async fn pqc_actual_probe_over_direct_and_authenticated_connect() {
+              let (proxy,addr)=start_proxy("[\"http\"]",Some(("expected-user","expected-password")));
+              for routed in [false,true] {
+                  for hybrid in [false,true] {
+                      for trusted in [false,true] {
+                          let (port,server)=serve_probe_tls(hybrid,trusted).await;
+                          let suffix=if trusted {"trusted"}else{"untrusted"};
+                          let url=format!("https://127.0.0.1:{port}/{suffix}");
+                          let mut p=plan("127.0.0.1",Some(port),&format!("http://expected-user:expected-password@{addr}"),vec![ProbeSpec::Http{url,method:"GET".into()}]);
+                          if !routed { p.route=RouteSpec::Direct; }
+                          let report=ProbeEngine::default().execute(p).await;
+                          if trusted {
+                              assert_eq!(report.probes[0].status,ProbeStatus::Ok,"{report:?}");
+                              let Some(ProbeEvidence::Http(e))=&report.probes[0].evidence else {panic!("{report:?}")};
+                              assert_eq!(e.status,Some(200)); assert_eq!(e.body_sample_bytes,2);
+                          } else {
+                              assert_eq!(report.probes[0].status,ProbeStatus::Failed,"{report:?}");
+                              assert_eq!(report.probes[0].error.as_ref().unwrap().kind,DiagnosticErrorKind::Tls);
+                          }
+                          assert!(!report.to_json().unwrap().contains("expected-password"));
+                          server.await.unwrap();
+                      }
+                  }
+              }
+              proxy.shutdown_blocking().unwrap();
+          }
+          ''')
+          PY
+          cargo fmt --all
+      - name: Actual private HTTPS loopback probe and route semantics
+        run: |
+          cargo test --locked -p eggprobe-core --test routed_qualification pqc_actual_probe_over_direct_and_authenticated_connect -- --nocapture
+          cargo test --locked -p eggprobe-core --test routed_qualification http_connect_route_reaches_http1_origin
+          cargo test --locked -p eggprobe-core --test routed_qualification http_connect_auth_rejection_keeps_typed_provenance
+          cargo test --locked -p eggprobe-core --test routed_qualification routed_hop_connect_error_keeps_typed_stage_and_never_dials_target_directly
