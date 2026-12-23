@@ -72,6 +72,14 @@ jobs:
                           .additional_ca_certificate_path(path.join("ca.pem")).unwrap().build());
                   }
           '''.replace("\n        ", "\n")+s[index:]
+          entry='    if let Some(kind) = failure.network_failure_kind() {\n'
+          assert s.count(entry)==1
+          s=s.replace(entry,'''    // Staged adapter migration: typed TLS evidence takes precedence over generic connect.
+              eprintln!("probe classification: kind={} transport={:?} network={:?}", failure.error().kind(), failure.error().transport_failure_kind(), failure.network_failure_kind());
+              if failure.error().custom_transport_error().is_none() && matches!(failure.error().transport_failure_kind(), Some(eggfetch_core::TransportFailureKind::Tls)) {
+                  return simple_error(DiagnosticErrorKind::Tls, DiagnosticStage::TlsHandshake, "TLS handshake failed");
+              }
+          '''+entry)
           engine.write_text(s)
           p=Path("crates/eggprobe-core/tests/routed_qualification.rs")
           p.write_text(p.read_text()+r'''
@@ -126,16 +134,17 @@ jobs:
                           let mut p=plan("127.0.0.1",Some(port),&format!("http://expected-user:expected-password@{addr}"),vec![ProbeSpec::Http{url,method:"GET".into()}]);
                           if !routed { p.route=RouteSpec::Direct; }
                           let report=ProbeEngine::default().execute(p).await;
+                          server.await.unwrap();
                           if trusted {
                               assert_eq!(report.probes[0].status,ProbeStatus::Ok,"{report:?}");
                               let Some(ProbeEvidence::Http(e))=&report.probes[0].evidence else {panic!("{report:?}")};
                               assert_eq!(e.status,Some(200)); assert_eq!(e.body_sample_bytes,2);
                           } else {
                               assert_eq!(report.probes[0].status,ProbeStatus::Failed,"{report:?}");
-                              assert_eq!(report.probes[0].error.as_ref().unwrap().kind,DiagnosticErrorKind::Tls);
+                              assert_eq!(report.probes[0].error.as_ref().unwrap().kind,DiagnosticErrorKind::Tls,"{report:?}");
+                              assert_eq!(report.probes[0].error.as_ref().unwrap().stage,DiagnosticStage::TlsHandshake);
                           }
                           assert!(!report.to_json().unwrap().contains("expected-password"));
-                          server.await.unwrap();
                       }
                   }
               }
