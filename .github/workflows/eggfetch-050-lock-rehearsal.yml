@@ -1,0 +1,47 @@
+name: EggProbe published EggFetch 0.5.0 registry rehearsal
+on:
+  push:
+    branches: [work/eggfetch-050-lock-resolution]
+    paths: [.github/workflows/eggfetch-050-lock-rehearsal.yml]
+permissions:
+  contents: read
+jobs:
+  resolve-and-qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 75961a95dd4aa9c1313940fb40d15e435e963965
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.89.0"
+          components: rustfmt
+      - name: Resolve published core with unchanged feature profile
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("crates/eggprobe-core/Cargo.toml")
+          s=p.read_text()
+          old='eggfetch-core = { version = "0.2.0", default-features = false, features = ["advanced-routing", "standard-http1", "standard-http2", "tls-rustls"] }'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,old.replace("0.2.0","0.5.0")))
+          PY
+          cargo update -p eggfetch-core@0.2.0 --precise 0.5.0
+          echo LOCK_DIFF_BEGIN
+          git diff --no-color -- Cargo.lock
+          echo LOCK_DIFF_END
+          sha256sum Cargo.lock
+          cargo tree --locked --workspace --all-features -e features -i eggfetch-core@0.5.0 | tee "$RUNNER_TEMP/eggfetch-features"
+          for feature in standard-http1 standard-http2 advanced-routing tls-rustls; do
+            grep -F "eggfetch-core feature \"$feature\"" "$RUNNER_TEMP/eggfetch-features"
+          done
+          if grep -E 'eggfetch-core feature "(default|redirects|logical-retry|tls-aws-lc-pqc|tls-native-roots|http3)"' "$RUNNER_TEMP/eggfetch-features"; then exit 1; fi
+      - name: Compile and qualify local routed and TLS semantics
+        run: |
+          set -euo pipefail
+          cargo check --locked --workspace --all-targets --all-features
+          cargo test --locked -p eggprobe-core --lib tls_fixture_tests -- --nocapture
+          cargo test --locked -p eggprobe-core --test routed_qualification -- --nocapture
