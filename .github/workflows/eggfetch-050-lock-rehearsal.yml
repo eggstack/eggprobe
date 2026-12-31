@@ -45,3 +45,34 @@ jobs:
           cargo check --locked --workspace --all-targets --all-features
           cargo test --locked -p eggprobe-core --lib tls_fixture_tests -- --nocapture
           cargo test --locked -p eggprobe-core --test routed_qualification -- --nocapture
+      - name: Verify actual untrusted HTTPS diagnostic classification
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("crates/eggprobe-core/tests/routed_qualification.rs")
+          p.write_text(p.read_text()+"\n#[tokio::test]\nasync fn untrusted_https_origin_keeps_tls_failure_on_direct_and_authenticated_connect() {\n    install_crypto_provider();\n    let (proxy, proxy_addr) =\n        start_proxy(\"[\\\"http\\\"]\", Some((\"fixture-user\", \"fixture-password\")));\n    for routed in [false, true] {\n        let generated = rcgen::generate_simple_self_signed(vec![\"127.0.0.1\".into()]).unwrap();\n        let cert = generated.cert.der().clone();\n        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(\n            generated.key_pair.serialize_der(),\n        );\n        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(\n            rustls::crypto::ring::default_provider(),\n        ))\n        .with_safe_default_protocol_versions()\n        .unwrap()\n        .with_no_client_auth()\n        .with_single_cert(vec![cert], key.into())\n        .unwrap();\n        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));\n        let listener = TcpListener::bind(\"127.0.0.1:0\").await.unwrap();\n        let port = listener.local_addr().unwrap().port();\n        let peer = tokio::spawn(async move {\n            let (stream, _) = listener.accept().await.unwrap();\n            match acceptor.accept(stream).await {\n                Ok(_) => panic!(\"untrusted origin completed TLS\"),\n                Err(error) => error,\n            }\n        });\n        let mut probe = plan(\n            \"127.0.0.1\",\n            Some(port),\n            &format!(\"http://fixture-user:fixture-password@{proxy_addr}\"),\n            vec![ProbeSpec::Http {\n                url: format!(\"https://127.0.0.1:{port}/untrusted\"),\n                method: \"GET\".into(),\n            }],\n        );\n        if !routed {\n            probe.route = RouteSpec::Direct;\n        }\n        probe.execution.deadline = DurationMicros::from_micros(6_000_000);\n        let report = ProbeEngine::default().execute(probe).await;\n        let error = report.probes[0].error.as_ref().expect(\"TLS failure\");\n        assert_eq!(error.kind, DiagnosticErrorKind::Tls, \"{error:?}\");\n        assert_eq!(error.stage, DiagnosticStage::TlsHandshake, \"{error:?}\");\n        assert!(report.probes[0].evidence.is_none());\n        assert!(!report.to_json().unwrap().contains(\"fixture-password\"));\n        let peer_error = tokio::time::timeout(Duration::from_secs(6), peer)\n            .await\n            .expect(\"peer observed a failed handshake\")\n            .unwrap();\n        if !routed {\n            assert!(\n                matches!(\n                    peer_error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()),\n                    Some(rustls::Error::AlertReceived(rustls::AlertDescription::UnknownCA))\n                ),\n                \"unexpected direct peer failure: {peer_error:?}\"\n            );\n        }\n    }\n    proxy.shutdown_blocking().unwrap();\n}\n")
+          PY
+          cargo fmt --all
+          if cargo test --locked -p eggprobe-core --test routed_qualification untrusted_https_origin_keeps_tls_failure_on_direct_and_authenticated_connect -- --exact --nocapture > "$RUNNER_TEMP/negative.log" 2>&1; then
+            cat "$RUNNER_TEMP/negative.log"
+            echo CLASSIFICATION_ALREADY_CORRECT
+          else
+            cat "$RUNNER_TEMP/negative.log"
+            grep -F 'left: Io' "$RUNNER_TEMP/negative.log"
+            grep -F 'right: Tls' "$RUNNER_TEMP/negative.log"
+            python3 - <<'PY'
+          from pathlib import Path
+          p=Path("crates/eggprobe-core/src/engine.rs")
+          s=p.read_text()
+          marker='    if let Some(kind) = failure.network_failure_kind() {\n'
+          assert s.count(marker)==1
+          p.write_text(s.replace(marker,"    if failure.error().custom_transport_error().is_none()\n        && matches!(\n            failure.error().transport_failure_kind(),\n            Some(eggfetch_core::TransportFailureKind::Tls)\n        )\n    {\n        return simple_error(\n            DiagnosticErrorKind::Tls,\n            DiagnosticStage::TlsHandshake,\n            \"TLS handshake failed\",\n        );\n    }\n"+marker))
+          PY
+            cargo fmt --all
+            cargo test --locked -p eggprobe-core --test routed_qualification -- --nocapture
+            echo CLASSIFICATION_CORRECTION_VERIFIED
+          fi
+          echo QUALIFICATION_DIFF_BEGIN
+          git diff --no-color -- crates/eggprobe-core/src/engine.rs crates/eggprobe-core/tests/routed_qualification.rs
+          echo QUALIFICATION_DIFF_END
