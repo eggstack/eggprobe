@@ -21,7 +21,7 @@
 
 ## 4. External dependencies
 
-Reviewed baselines (`plans/registry.md`; re-check at execution): `eggfetch-core 0.2.0` (`advanced-routing,standard-http1,standard-http2,tls-rustls`; pulls `eggfetch-http-connect 0.2.0`); `eggress-core`/`eggress-embed` 1.0.8 (`pproxy-compat`; transitive `eggress-*` 1.0.8); toolchain 1.89.0; workspace `clap 4.5`, `serde/serde_json`, `schemars 1.2`, `rustls 0.23 (ring,std,tls12)`, `thiserror 2.0`, `tokio 1.47 (io-util,macros,net,rt-multi-thread,signal,sync,time)`, `tokio-rustls 0.26`, `url 2.5`, `webpki-roots 0.26`; dev `h2 0.4.12`, `http 1.3`, `rcgen 0.13.2`. Siblings: Eggpack (Contract M002 + Manifest M001/M001a closed; M002/Build M001/Bootstrap M001/interop M001 ready-unclosed), Eggup (producer `eggup-dist` retired; consumer layers qualified; manifest adapter unstable), CodeGG convention `239c51d…`.
+Reviewed baselines (`plans/registry.md`; re-check at execution): `eggfetch-core 0.5.0` (defaults off; `advanced-routing,standard-http1,standard-http2,tls-rustls`); `eggress-core`/`eggress-embed` 1.0.14 (`pproxy-compat`; transitive `eggress-*` 1.0.14 and `eggfetch-http-connect 0.2.0`); toolchain 1.89.0; workspace `clap 4.5`, `serde/serde_json`, `schemars 1.2`, `rustls 0.23 (ring,std,tls12)`, `thiserror 2.0`, `tokio 1.47 (io-util,macros,net,rt-multi-thread,signal,sync,time)`, `tokio-rustls 0.26`, `url 2.5`, `webpki-roots 0.26`; dev `h2 0.4.12`, `http 1.3`, `rcgen 0.13.2`. Siblings: Eggpack (Contract M002 + Manifest M001/M001a closed; M002/Build M001/Bootstrap M001/interop M001 ready-unclosed), Eggup (producer `eggup-dist` retired; consumer layers qualified; manifest adapter unstable), CodeGG convention `239c51d…`.
 
 ## 5. Key File References
 

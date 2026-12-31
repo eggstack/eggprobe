@@ -1245,6 +1245,18 @@ fn normalize_http_failure(failure: &eggfetch_core::RequestFailure) -> Diagnostic
             "HTTP deadline exceeded",
         );
     }
+    if failure.error().custom_transport_error().is_none()
+        && matches!(
+            failure.error().transport_failure_kind(),
+            Some(eggfetch_core::TransportFailureKind::Tls)
+        )
+    {
+        return simple_error(
+            DiagnosticErrorKind::Tls,
+            DiagnosticStage::TlsHandshake,
+            "TLS handshake failed",
+        );
+    }
     if let Some(kind) = failure.network_failure_kind() {
         return match kind {
             eggfetch_core::NetworkFailureKind::Dns => simple_error(

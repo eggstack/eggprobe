@@ -39,7 +39,7 @@ Shared resolution `addresses()` → `resolve_addresses()` (`engine.rs:185-191,83
 
 ## 3. Eggfetch-backed HTTP
 
-Deps (`eggprobe-core/Cargo.toml:12-14`): `eggfetch-core 0.2.0` (`advanced-routing,standard-http1,standard-http2,tls-rustls`), no QUIC/H3; `eggress-core`/`eggress-embed` 1.0.8; `tokio 1.47`, `rustls 0.23`, `tokio-rustls 0.26`.
+Deps (`eggprobe-core/Cargo.toml:12-14`): `eggfetch-core 0.5.0` (`advanced-routing,standard-http1,standard-http2,tls-rustls`), defaults off, no QUIC/H3/native roots/PQC; `eggress-core`/`eggress-embed` 1.0.14; `tokio 1.47`, `rustls 0.23`, `tokio-rustls 0.26`.
 
 * `http()` (`engine.rs:309-371`): method parse (invalid → `Protocol/Request`); builder `automatic_decompression(false)`, `max_decoded_body_size(4096)`; dialer `PolicyDialer` (direct) vs `RouteDialer` (Eggress, bad expression → `Protocol/HopHandshake`); `request.send_detailed()` → `normalize_http_failure()` on error; success records `status`, `protocol` (`"{:?}"` of version, e.g. `HTTP/1.1`), `body_sample_bytes = min(len,4096)`.
 * `PolicyDialer` (`engine.rs:714-747`): enforces `Strict` inside eggfetch path; serial connect; `Rejected` on policy, `Other` on DNS.

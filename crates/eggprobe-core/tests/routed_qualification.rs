@@ -469,3 +469,69 @@ async fn routed_dns_evidence_labels_local_client_scope() {
     );
     proxy.shutdown_blocking().unwrap();
 }
+
+#[tokio::test]
+async fn untrusted_https_origin_keeps_tls_failure_on_direct_and_authenticated_connect() {
+    install_crypto_provider();
+    let (proxy, proxy_addr) = start_proxy("[\"http\"]", Some(("fixture-user", "fixture-password")));
+    for routed in [false, true] {
+        let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert = generated.cert.der().clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der());
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            match acceptor.accept(stream).await {
+                Ok(_) => panic!("untrusted origin completed TLS"),
+                Err(error) => error,
+            }
+        });
+        let mut probe = plan(
+            "127.0.0.1",
+            Some(port),
+            &format!("http://fixture-user:fixture-password@{proxy_addr}"),
+            vec![ProbeSpec::Http {
+                url: format!("https://127.0.0.1:{port}/untrusted"),
+                method: "GET".into(),
+            }],
+        );
+        if !routed {
+            probe.route = RouteSpec::Direct;
+        }
+        probe.execution.deadline = DurationMicros::from_micros(6_000_000);
+        let report = ProbeEngine::default().execute(probe).await;
+        let error = report.probes[0].error.as_ref().expect("TLS failure");
+        assert_eq!(error.kind, DiagnosticErrorKind::Tls, "{error:?}");
+        assert_eq!(error.stage, DiagnosticStage::TlsHandshake, "{error:?}");
+        assert!(report.probes[0].evidence.is_none());
+        assert!(!report.to_json().unwrap().contains("fixture-password"));
+        let peer_error = tokio::time::timeout(Duration::from_secs(6), peer)
+            .await
+            .expect("peer observed a failed handshake")
+            .unwrap();
+        if !routed {
+            assert!(
+                matches!(
+                    peer_error
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+                    Some(rustls::Error::AlertReceived(
+                        rustls::AlertDescription::UnknownCA
+                    ))
+                ),
+                "unexpected direct peer failure: {peer_error:?}"
+            );
+        }
+    }
+    proxy.shutdown_blocking().unwrap();
+}
