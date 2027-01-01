@@ -1237,6 +1237,14 @@ fn deadline_results(plan: &ProbePlan) -> Vec<ProbeResult> {
         .collect()
 }
 
+fn has_typed_tls_failure(failure: &eggfetch_core::RequestFailure) -> bool {
+    failure.error().custom_transport_error().is_none()
+        && matches!(
+            failure.error().transport_failure_kind(),
+            Some(eggfetch_core::TransportFailureKind::Tls)
+        )
+}
+
 fn normalize_http_failure(failure: &eggfetch_core::RequestFailure) -> DiagnosticError {
     if failure.is_timeout() {
         return simple_error(
@@ -1245,12 +1253,7 @@ fn normalize_http_failure(failure: &eggfetch_core::RequestFailure) -> Diagnostic
             "HTTP deadline exceeded",
         );
     }
-    if failure.error().custom_transport_error().is_none()
-        && matches!(
-            failure.error().transport_failure_kind(),
-            Some(eggfetch_core::TransportFailureKind::Tls)
-        )
-    {
+    if has_typed_tls_failure(failure) {
         return simple_error(
             DiagnosticErrorKind::Tls,
             DiagnosticStage::TlsHandshake,
